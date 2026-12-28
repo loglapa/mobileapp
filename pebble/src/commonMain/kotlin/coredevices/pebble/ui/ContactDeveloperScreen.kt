@@ -34,6 +34,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -50,6 +51,7 @@ import coreapp.pebble.generated.resources.contact_dev_add_files
 import coreapp.pebble.generated.resources.contact_dev_add_photos
 import coreapp.pebble.generated.resources.contact_dev_attach_hint
 import coreapp.pebble.generated.resources.contact_dev_attachment_size
+import coreapp.pebble.generated.resources.contact_dev_attachment_limit
 import coreapp.pebble.generated.resources.contact_dev_attachment_too_large
 import coreapp.pebble.generated.resources.contact_dev_characters_remaining
 import coreapp.pebble.generated.resources.contact_dev_email_not_verified
@@ -64,6 +66,7 @@ import coreapp.pebble.generated.resources.contact_dev_sent
 import coreapp.pebble.generated.resources.contact_dev_sign_in_again
 import coreapp.pebble.generated.resources.contact_dev_sign_in_required
 import coreapp.pebble.generated.resources.contact_dev_title
+import coreapp.pebble.generated.resources.watches_screenshot
 import coreapp.util.generated.resources.back
 import coreapp.util.generated.resources.close
 import coreapp.util.generated.resources.remove
@@ -89,7 +92,15 @@ import coreapp.util.generated.resources.Res as UtilRes
 
 private const val MAX_BODY = 5000
 private const val MAX_ATTACHMENTS = 3
-private const val MAX_ATTACHMENT_BYTES = 2L * 1024 * 1024
+internal const val MAX_ATTACHMENT_BYTES = 2L * 1024 * 1024
+
+internal inline fun <T> List<ContactAttachment>.appendPicked(
+    picked: List<T>,
+    prepare: (T) -> ContactAttachment,
+): List<ContactAttachment>? {
+    if (picked.size > MAX_ATTACHMENTS - size) return null
+    return this + picked.map(prepare)
+}
 
 @Composable
 fun ContactDeveloperScreen(
@@ -97,14 +108,27 @@ fun ContactDeveloperScreen(
     appId: String,
     appTitle: String,
 ) {
+    val userId by Firebase.auth.authStateChanged
+        .map { it?.uid }
+        .collectAsState(Firebase.auth.currentUser?.uid)
+
+    // Keep drafts and pending captures local to the recipient and signed-in account.
+    key(appId, userId) {
+        ContactDeveloperForm(coreNav, appId, appTitle, signedIn = userId != null)
+    }
+}
+
+@Composable
+private fun ContactDeveloperForm(
+    coreNav: CoreNav,
+    appId: String,
+    appTitle: String,
+    signedIn: Boolean,
+) {
     val api = koinInject<ContactDeveloperApi>()
     val platform = koinInject<Platform>()
     val scope = rememberCoroutineScope()
     val logger = remember { Logger.withTag("ContactDeveloperScreen") }
-
-    val signedIn by Firebase.auth.authStateChanged
-        .map { it != null }
-        .collectAsState(Firebase.auth.currentUser != null)
 
     var showSignInDialog by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf("") }
@@ -114,13 +138,11 @@ fun ContactDeveloperScreen(
     var error by remember { mutableStateOf<String?>(null) }
 
     fun handlePicked(picked: List<DocumentAttachment>?) {
-        if (picked == null) return
-        val capped = picked.take(MAX_ATTACHMENTS)
+        if (picked == null || sending || sent) return
         // The picker's reported size can be unreliable on Android (uses
         // InputStream.available()); read bytes eagerly so we can enforce
         // the 2 MB cap on the actual content, and so retries reuse the data.
-        val prepared = mutableListOf<ContactAttachment>()
-        for (doc in capped) {
+        attachments = attachments.appendPicked(picked) { doc ->
             val bytes = try {
                 doc.source().use { it.readByteArray() }
             } catch (e: Exception) {
@@ -132,14 +154,16 @@ fun ContactDeveloperScreen(
                 scope.launch { error = getString(Res.string.contact_dev_attachment_too_large, doc.fileName) }
                 return
             }
-            prepared += ContactAttachment(
+            ContactAttachment(
                 fileName = doc.fileName,
                 mimeType = doc.mimeType,
                 bytes = bytes,
             )
+        } ?: run {
+            scope.launch { error = getString(Res.string.contact_dev_attachment_limit, MAX_ATTACHMENTS) }
+            return
         }
         error = null
-        attachments = prepared
     }
 
     val pickAttachments = rememberOpenDocumentLauncher(::handlePicked)
@@ -301,6 +325,28 @@ fun ContactDeveloperScreen(
                                 )
                             }
                         }
+                        val canCapture = !sending && attachments.size < MAX_ATTACHMENTS
+                        var showScreenshot by remember(canCapture) { mutableStateOf(false) }
+                        PebbleElevatedButton(
+                            text = stringResource(Res.string.watches_screenshot),
+                            onClick = { showScreenshot = true },
+                            enabled = !sending && attachments.size < MAX_ATTACHMENTS,
+                            primaryColor = false,
+                        )
+                        val captures = remember { ContactScreenshotLocks() }
+                        if (showScreenshot && canCapture) {
+                            ContactScreenshotDialog(
+                                captures = captures,
+                                onDismiss = { showScreenshot = false },
+                                onAttach = { screenshot ->
+                                    if (!sending && attachments.size < MAX_ATTACHMENTS) {
+                                        attachments += screenshot
+                                        error = null
+                                    }
+                                    showScreenshot = false
+                                },
+                            )
+                        }
                         attachments.forEachIndexed { index, file ->
                             Row(
                                 modifier = Modifier
@@ -313,6 +359,7 @@ fun ContactDeveloperScreen(
                                     stringResource(Res.string.contact_dev_attachment_size, file.fileName, file.bytes.size / 1024),
                                     fontSize = 12.sp,
                                     modifier = Modifier
+                                        .weight(1f)
                                         .padding(start = 4.dp),
                                 )
                                 Spacer(Modifier.size(0.dp))

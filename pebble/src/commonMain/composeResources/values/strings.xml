@@ -480,12 +480,18 @@
     <string name="contact_dev_message">Message</string>
     <string name="contact_dev_characters_remaining">%1$d characters remaining</string>
     <string name="contact_dev_attach_hint">Attach up to %1$d files, 2 MB each (optional)</string>
+    <string name="contact_dev_connect_watch">Connect a compatible watch to take a screenshot.</string>
+    <string name="contact_dev_capture_hint">Open the app or watchface on your watch. Capture takes a picture of whatever is on the watch screen. Review it before attaching.</string>
+    <string name="contact_dev_capture">Capture</string>
+    <string name="contact_dev_capture_failed">Could not capture the watch screen. Check the connection and try again.</string>
+    <string name="contact_dev_attach_capture">Attach screenshot</string>
     <string name="contact_dev_add_files">Add files</string>
     <string name="contact_dev_add_photos">Add photos</string>
     <!-- %1$s is a file name, %2$d its size in kilobytes -->
     <string name="contact_dev_attachment_size">%1$s — %2$d KB</string>
     <string name="contact_dev_send">Send message</string>
     <string name="contact_dev_read_failed">Could not read "%1$s".</string>
+    <string name="contact_dev_attachment_limit">You can attach up to %1$d files in total. Select fewer files.</string>
     <string name="contact_dev_attachment_too_large">Attachment "%1$s" exceeds 2 MB.</string>
     <string name="contact_dev_enter_message">Please enter a message.</string>
     <!-- %1$d is the message length, %2$d the maximum -->
