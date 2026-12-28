@@ -2,6 +2,15 @@ package io.rebble.libpebblecommon.plugin
 
 import com.russhwolf.settings.MapSettings
 import io.rebble.libpebblecommon.LibPebbleAnalytics
+import io.rebble.libpebblecommon.WatchConfig
+import io.rebble.libpebblecommon.asFlow
+import io.rebble.libpebblecommon.calendar.CalendarEvent
+import io.rebble.libpebblecommon.calendar.NewCalendarEvent
+import io.rebble.libpebblecommon.calendar.SystemCalendar
+import io.rebble.libpebblecommon.calendar.anchorAllDayToUtc
+import io.rebble.libpebblecommon.connection.endpointmanager.blobdb.TimeProvider
+import io.rebble.libpebblecommon.database.dao.CalendarDao
+import io.rebble.libpebblecommon.database.entity.CalendarEntity
 import io.rebble.libpebblecommon.database.entity.LockerAppPermission
 import io.rebble.libpebblecommon.permissions.APP
 import io.rebble.libpebblecommon.permissions.FakePermissionDao
@@ -12,6 +21,7 @@ import io.rebble.libpebblecommon.permissions.permissions
 import io.rebble.libpebblecommon.permissions.subject
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
@@ -20,7 +30,11 @@ import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.datetime.TimeZone
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -29,7 +43,10 @@ import kotlin.test.assertEquals
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
 import kotlin.time.Duration
+import kotlin.time.Duration.Companion.days
+import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.Instant
 import kotlin.uuid.Uuid
 
 private val PLUGIN = Uuid.parse("00000000-0000-0000-0002-0000000000c1")
@@ -103,6 +120,102 @@ class PluginClientTest {
     }
 
     private fun ClientFakePlugin.registered(): PluginMetadata = also { registry.registerPlugin(it) }.metadata
+
+    @Test
+    fun calendarBoundsAreRejectedBeforeCallingOtherSources() = runTest {
+        val plugin = ClientFakePlugin()
+        val request = SourceRequest("weather", "now", from = 0, to = 86400)
+        val result = client.observe(PluginCaller.Host(), plugin.registered(), request).first()
+        assertEquals(PluginErrors.INVALID_REQUEST, assertIs<SourceUpdate.Error>(result).code)
+        assertTrue(plugin.requested.isEmpty())
+    }
+
+    @Test
+    fun calendarObserverRecoversAfterPermissionGrantAndIsReused() = runTest {
+        val calendar = RecordingCalendar().apply { permitted = false }
+        val plugin = CalendarPlugin(
+            calendar, calendar, object : TimeProvider { override fun now() = Instant.fromEpochSeconds(0) },
+            WatchConfig().asFlow(),
+        )
+        client.registerPlugin(plugin)
+        val request = SourceRequest("calendar", "event", from = 0, to = 86400)
+        val updates = client.observe(PluginCaller.Host(), plugin.metadata, request)
+        val first = backgroundScope.launch { updates.collect {} }
+        runCurrent()
+        assertEquals(1, calendar.registrations)
+        assertTrue(calendar.queries.isEmpty())
+        calendar.permitted = true
+        advanceTimeBy(1.minutes)
+        runCurrent()
+        assertEquals(2, calendar.registrations)
+        assertEquals(1, calendar.queries.size)
+        calendar.permitted = false
+        advanceTimeBy(1.minutes)
+        runCurrent()
+        assertEquals(1, calendar.queries.size)
+        // The observer stays registered across a second grant, as on iOS.
+        calendar.permitted = true
+        advanceTimeBy(1.minutes)
+        runCurrent()
+        assertEquals(2, calendar.queries.size)
+        assertEquals(2, calendar.registrations)
+        first.cancel()
+        calendar.queries.clear()
+        backgroundScope.launch { updates.collect {} }
+        runCurrent()
+        assertEquals(2, calendar.registrations)
+        assertEquals(1, calendar.queries.size)
+        calendar.changes.emit(Unit)
+        advanceTimeBy(6.seconds)
+        assertEquals(2, calendar.queries.size)
+    }
+
+    @Test
+    fun calendarSubscriptionKeepsFixedBoundsAcrossChangesWithoutMinutePolling() = runTest {
+        val calendar = RecordingCalendar()
+        val from = Instant.parse("2026-03-01T00:00:00Z")
+        val to = from + 31.days
+        var current = from + 10.days
+        val plugin = CalendarPlugin(
+            calendar, calendar, object : TimeProvider { override fun now() = current },
+            WatchConfig().asFlow(),
+        )
+        client.registerPlugin(plugin)
+        val request = Json.decodeFromString<SourceRequest>(
+            """{"category":"calendar","item":"event","from":${from.epochSeconds},"to":${to.epochSeconds},"limit":200}"""
+        )
+        dao.insertOrReplace(deniedRow(PluginPermissions.CALENDAR).copy(granted = true))
+        fun observe(options: SourceRequest) = client.observe(APP_CALLER, plugin.metadata, options)
+        for (invalid in listOf(request.copy(to = null), request.copy(to = from.epochSeconds))) {
+            assertEquals(PluginErrors.INVALID_REQUEST, assertIs<SourceUpdate.Error>(observe(invalid).first()).code)
+        }
+        assertTrue(calendar.queries.isEmpty())
+
+        val updates = mutableListOf<SourceUpdate>()
+        backgroundScope.launch { observe(request).toList(updates) }
+        runCurrent()
+        assertIs<SourceUpdate.Data>(updates.single())
+        val zone = TimeZone.currentSystemDefault()
+        val bounds = minOf(from, from.anchorAllDayToUtc(zone)) to maxOf(to, to.anchorAllDayToUtc(zone))
+        current += 1.days
+        advanceTimeBy(2.minutes)
+        runCurrent()
+        assertEquals(listOf(bounds), calendar.queries)
+        calendar.changes.emit(Unit)
+        advanceTimeBy(6.seconds)
+        assertEquals(listOf(bounds, bounds), calendar.queries)
+        advanceTimeBy(28.minutes)
+        assertEquals(listOf(bounds, bounds, bounds), calendar.queries)
+
+        calendar.queries.clear()
+        backgroundScope.launch { observe(request.copy(from = null, to = null)).collect {} }
+        runCurrent()
+        val initial = current
+        current += 1.minutes
+        advanceTimeBy(1.minutes)
+        runCurrent()
+        assertEquals(listOf(initial to initial + 7.days, current to current + 7.days), calendar.queries)
+    }
 
     @Test
     fun aSubscriberCantPassItsOwnStringsOrSizesToThePlugin() = runTest {
@@ -409,4 +522,39 @@ class PluginClientTest {
 
     private fun deniedRow(permission: String) =
         LockerAppPermission(APP, permission, granted = false, requestedAtMs = 1, decidedAtMs = 1)
+}
+
+private class RecordingCalendar : SystemCalendar, CalendarDao {
+    val changes = MutableSharedFlow<Unit>()
+    val queries = mutableListOf<Pair<Instant, Instant>>()
+    private val work = CalendarEntity(
+        platformId = "cal", name = "Work", ownerName = "", ownerId = "", color = 0, enabled = true,
+    )
+
+    override fun getFlow() = flowOf(listOf(work))
+    var permitted = true
+    var registrations = 0
+    override fun registerForCalendarChanges(): Flow<Unit>? {
+        registrations++
+        return changes.takeIf { permitted }
+    }
+    override fun hasPermission() = permitted
+    override suspend fun getCalendarEvents(
+        calendar: CalendarEntity, startDate: Instant, endDate: Instant,
+    ): List<CalendarEvent> {
+        queries += startDate to endDate
+        return emptyList()
+    }
+
+    override suspend fun getCalendars() = listOf(work)
+    override suspend fun getAll() = listOf(work)
+    override suspend fun enableSyncForCalendar(calendar: CalendarEntity) = Unit
+    override suspend fun createEvent(calendarId: String, event: NewCalendarEvent): String? = null
+    override suspend fun defaultCalendarPlatformId(): String? = null
+    override fun supportsPinActions() = false
+    override suspend fun insertOrReplace(calendar: CalendarEntity) = Unit
+    override suspend fun update(calendar: CalendarEntity) = Unit
+    override suspend fun delete(calendar: CalendarEntity) = Unit
+    override suspend fun setEnabled(calendarId: Int, enabled: Boolean) = Unit
+    override suspend fun setIconCode(calendarId: Int, iconCode: String?) = Unit
 }

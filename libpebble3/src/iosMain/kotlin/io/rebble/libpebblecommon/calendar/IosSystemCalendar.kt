@@ -48,7 +48,6 @@ internal class IosSystemCalendar(
 ) : SystemCalendar {
     private val logger = Logger.withTag("IosSystemCalendar")
     private var _eventStore: EKEventStore? = null
-    private var calendarChangeObserver: Any? = null
 
     private suspend fun eventStore(): EKEventStore? {
         if (_eventStore != null) {
@@ -161,15 +160,11 @@ internal class IosSystemCalendar(
     override suspend fun enableSyncForCalendar(calendar: CalendarEntity) {
     }
 
-    override fun registerForCalendarChanges(): Flow<Unit>? {
+    // The phone syncer and calendar plugin both collect this singleton's notifications.
+    private val calendarChanges by lazy {
         val flow = MutableSharedFlow<Unit>(replay = 1) // replay = 1 can be useful if collection starts after an event
 
-        // Remove previous observer if any, to avoid multiple registrations
-        calendarChangeObserver?.let {
-            NSNotificationCenter.defaultCenter().removeObserver(it)
-        }
-
-        calendarChangeObserver = NSNotificationCenter.defaultCenter()
+        NSNotificationCenter.defaultCenter()
             .addObserverForName(
                 name = EKEventStoreChangedNotification,
                 `object` = null,
@@ -180,8 +175,10 @@ internal class IosSystemCalendar(
                     flow.emit(Unit)
                 }
             }
-        return flow
+        flow
     }
+
+    override fun registerForCalendarChanges(): Flow<Unit> = calendarChanges
 
     override fun hasPermission(): Boolean {
         return EKEventStore.authorizationStatusForEntityType(EKEntityType.EKEntityTypeEvent) == EKAuthorizationStatusAuthorized

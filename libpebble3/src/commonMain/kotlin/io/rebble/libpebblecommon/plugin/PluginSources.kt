@@ -24,6 +24,9 @@ internal data class SourceRequest(
     val properties: List<String>? = null,
     val iconPixelSize: IconPixelSize? = null,
     val limit: Int? = null,
+    val from: Long? = null,
+    val to: Long? = null,
+    val maxStalenessMs: Long? = null,
 ) {
     val key: String get() = "$category/$item"
 }

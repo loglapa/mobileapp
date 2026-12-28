@@ -491,6 +491,9 @@ navigator.geolocation.clearWatch = (id) => {
                 maxStalenessMs: config.maxStalenessMs,
                 iconPixelSize: config.iconPixelSize,
                 limit: config.limit,
+                // calendar/event accepts [from, to) in epoch seconds, up to 62 days.
+                from: config.from,
+                to: config.to,
             };
             try {
                 _Pebble.subscribeToSource(subscriptionId, JSON.stringify(request));

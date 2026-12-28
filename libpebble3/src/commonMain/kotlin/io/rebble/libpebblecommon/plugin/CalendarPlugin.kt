@@ -3,6 +3,7 @@ package io.rebble.libpebblecommon.plugin
 import io.rebble.libpebblecommon.WatchConfigFlow
 import io.rebble.libpebblecommon.calendar.CalendarEvent
 import io.rebble.libpebblecommon.calendar.SystemCalendar
+import io.rebble.libpebblecommon.calendar.anchorAllDayToUtc
 import io.rebble.libpebblecommon.calendar.transformDescription
 import io.rebble.libpebblecommon.connection.endpointmanager.blobdb.TimeProvider
 import io.rebble.libpebblecommon.database.dao.CalendarDao
@@ -11,11 +12,14 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.flow.sample
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toLocalDateTime
 import kotlinx.serialization.json.Json
@@ -72,37 +76,47 @@ internal class CalendarPlugin(
         limit: Int?,
     ): Flow<SourceEnvelope> {
         if (!serves(category, item)) return emptyFlow()
+        return observeEvents(properties, limit, null)
+    }
+
+    private val observerLock = Mutex()
+    private var observer: Flow<Unit>? = null
+
+    private suspend fun changes() = observerLock.withLock {
+        observer ?: systemCalendar.registerForCalendarChanges()?.also { observer = it }
+    }
+
+    private fun providerChanges() = flow {
+        var source = changes()
+        // Permission may be granted while this subscription stays open.
+        while (source == null) {
+            delay(REFRESH_INTERVAL)
+            source = changes()
+        }
+        emitAll(source.sample(CHANGE_DEBOUNCE))
+    }
+
+    fun observeEvents(
+        properties: List<String>?,
+        limit: Int?,
+        window: CalendarWindow?,
+    ): Flow<SourceEnvelope> {
         val withDescription = properties == null || PROPERTY_DESCRIPTION in properties
-        val changes = systemCalendar.registerForCalendarChanges()?.sample(CHANGE_DEBOUNCE)
-            ?: emptyFlow()
-        // Events fall out of the window with the passage of time alone, so a change signal isn't
-        // enough on its own to keep "the next event" true.
+        // Only upcoming events age out. Keep a slower fallback for missed provider notifications.
+        val interval = if (window == null) REFRESH_INTERVAL else 30.minutes
         val showDeclined = watchConfig.flow.map { it.watchConfig.calendarShowDeclinedEvents }
             .distinctUntilChanged()
         return combine(
             calendarDao.getFlow(),
             showDeclined,
-            merge(tick(REFRESH_INTERVAL), changes),
+            merge(tick(interval), providerChanges()),
         ) { cals, showDeclined, _ ->
-            toEnvelope(load(cals, showDeclined, limit ?: MAX_EVENTS), withDescription)
+            val events = if (systemCalendar.hasPermission()) {
+                val range = window ?: CalendarWindow.upcoming(timeProvider.now())
+                range.load(cals, showDeclined, limit ?: MAX_EVENTS, systemCalendar::getCalendarEvents)
+            } else emptyList()
+            toEnvelope(events, withDescription)
         }.distinctUntilChanged()
-    }
-
-    private suspend fun load(
-        calendars: List<CalendarEntity>,
-        showDeclined: Boolean,
-        limit: Int,
-    ): List<EventInCalendar> {
-        if (!systemCalendar.hasPermission()) return emptyList()
-        val now = timeProvider.now()
-        return calendars
-            .filter { it.enabled }
-            .flatMap { calendar ->
-                systemCalendar.getCalendarEvents(calendar, now, now + WINDOW)
-                    .filter { showDeclined || !it.declinedByCurrentUser }
-                    .map { EventInCalendar(it, calendar.name) }
-            }
-            .upcoming(now, limit)
     }
 
     private fun toEnvelope(events: List<EventInCalendar>, withDescription: Boolean) =
@@ -178,9 +192,17 @@ internal class CalendarPlugin(
     )
 
     private fun tick(interval: Duration) = flow {
+        var lastPermission: Boolean? = null
+        var elapsed = Duration.ZERO
         while (true) {
-            emit(Unit)
-            delay(interval)
+            val permitted = systemCalendar.hasPermission()
+            if (permitted != lastPermission || elapsed >= interval) {
+                emit(Unit)
+                lastPermission = permitted
+                elapsed = Duration.ZERO
+            }
+            delay(REFRESH_INTERVAL)
+            elapsed += REFRESH_INTERVAL
         }
     }
 
@@ -198,7 +220,6 @@ internal class CalendarPlugin(
 
         private const val ALL_DAY_LABEL = "All day"
         private const val MAX_EVENTS = 10
-        private val WINDOW = 7.days
         private val REFRESH_INTERVAL = 1.minutes
         private val CHANGE_DEBOUNCE = 5.seconds
         private val TEXT_SHAPES =
@@ -208,11 +229,53 @@ internal class CalendarPlugin(
 
 internal data class EventInCalendar(val event: CalendarEvent, val calendarName: String)
 
-/** Ordered by start, but selected on end: an event you are in the middle of is still upcoming. */
-internal fun List<EventInCalendar>.upcoming(now: Instant, limit: Int): List<EventInCalendar> =
-    filter { it.event.endTime > now }
-        .sortedBy { it.event.startTime }
-        .take(limit)
+internal fun SourceRequest.calendarWindow(): CalendarWindow? {
+    val start = from?.let { Instant.fromEpochSeconds(it) } ?: return null
+    val end = to?.let { Instant.fromEpochSeconds(it) } ?: return null
+    // Leave room for local offsets at the limits of calendar date arithmetic.
+    if (start <= Instant.DISTANT_PAST || end >= Instant.DISTANT_FUTURE) return null
+    if (end <= start || end - start > 62.days) return null
+    return CalendarWindow(start, end, TimeZone.currentSystemDefault())
+}
+
+internal class CalendarWindow(
+    private val start: Instant,
+    private val end: Instant,
+    private val timeZone: TimeZone?,
+) {
+    // All-day dates are stored at UTC midnight. Include both representations in the provider query.
+    private val allDayStart = timeZone?.let { start.anchorAllDayToUtc(it) } ?: start
+    private val allDayEnd = timeZone?.let { end.anchorAllDayToUtc(it) } ?: end
+
+    suspend fun load(
+        calendars: List<CalendarEntity>,
+        showDeclined: Boolean,
+        limit: Int,
+        query: suspend (CalendarEntity, Instant, Instant) -> List<CalendarEvent>,
+    ): List<EventInCalendar> = calendars
+        .filter { it.enabled }
+        .flatMap { calendar ->
+            query(calendar, minOf(start, allDayStart), maxOf(end, allDayEnd))
+                .filter { showDeclined || !it.declinedByCurrentUser }
+                .map { EventInCalendar(it, calendar.name) }
+        }
+        .let { select(it, limit) }
+
+    fun select(events: List<EventInCalendar>, limit: Int): List<EventInCalendar> =
+        events.filter { (event) ->
+            // For rolling subscriptions the provider already applied the upper bound
+            // before converting local all-day events to UTC midnight.
+            if (timeZone == null && event.allDay) event.endTime > start
+            else if (event.allDay) event.endTime > allDayStart && event.startTime < allDayEnd
+            else event.endTime > start && event.startTime < end
+        }
+            .sortedBy { it.event.startTime }
+            .take(limit)
+
+    companion object {
+        fun upcoming(now: Instant): CalendarWindow = CalendarWindow(now, now + 7.days, timeZone = null)
+    }
+}
 
 private fun Instant.localTime(): String {
     val local = toLocalDateTime(TimeZone.currentSystemDefault())

@@ -102,7 +102,6 @@ internal class PluginClient(
             ?: SourceUpdate.Error(PluginErrors.UNKNOWN, "$category/$item ended without data")
     } ?: SourceUpdate.Error(PluginErrors.TIMEOUT, "no data from $category/$item in $timeout")
 
-    @OptIn(ExperimentalCoroutinesApi::class)
     override fun observe(
         caller: PluginCaller,
         plugin: PluginMetadata,
@@ -111,7 +110,18 @@ internal class PluginClient(
         properties: List<String>?,
         iconPixelSize: IconPixelSize?,
         limit: Int?,
+    ): Flow<SourceUpdate> = observe(
+        caller, plugin,
+        SourceRequest(category, item, properties = properties, iconPixelSize = iconPixelSize, limit = limit),
+    )
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun observe(
+        caller: PluginCaller,
+        plugin: PluginMetadata,
+        request: SourceRequest,
     ): Flow<SourceUpdate> = flow {
+        val (category, item) = request
         val target = registry.findPlugin(plugin.pluginUuid.toString())
         val declaration = target?.sources?.firstOrNull { it.serves(category, item) }
         if (target == null || declaration == null) {
@@ -119,12 +129,15 @@ internal class PluginClient(
             return@flow
         }
         // Whatever the caller chooses reaches the plugin, which may send it off the phone.
-        val declared = properties?.filter { it in declaration.properties }
-        val pixels = iconPixelSize?.clamped()
-        val cap = limit.clampedLimit()
+        val declared = request.properties?.filter { it in declaration.properties }
+        val options = request.copy(
+            properties = declared,
+            iconPixelSize = request.iconPixelSize?.clamped(),
+            limit = request.limit.clampedLimit(),
+        )
         count(caller, target.pluginUuid, PluginHeartbeatCounters.SUBSCRIPTIONS, PluginHeartbeatCounters.HOST_OBSERVATIONS, PluginHeartbeatCounters.PKJS_OBSERVATIONS)
         if (caller !is PluginCaller.App) {
-            emitAll(serve(caller, target, declaration, category, item, declared, pixels, cap))
+            emitAll(serve(caller, target, declaration, options))
             return@flow
         }
         val required = requiredOfCaller(declaration)
@@ -141,7 +154,7 @@ internal class PluginClient(
                     if (scope != null) {
                         // The scoping properties are needed to filter by, whether asked for or not.
                         val wanted = declared?.plus(scope.keys)?.distinct()
-                        serve(caller, target, declaration, category, item, wanted, pixels, cap).map { it.scopedTo(scope) }
+                        serve(caller, target, declaration, options.copy(properties = wanted)).map { it.scopedTo(scope) }
                     } else {
                         val refused = asked.associateWith { permissions.check(caller.subject, it) }
                             .filterValues { it != PermissionDecision.Granted }
@@ -154,7 +167,7 @@ internal class PluginClient(
                     }
                 }
         )
-    }.map { it.takeInstances(limit.clampedLimit() ?: Plugin.MAX_LIMIT) }
+    }.map { it.takeInstances(request.limit.clampedLimit() ?: Plugin.MAX_LIMIT) }
 
     private fun Int?.clampedLimit() = this?.coerceIn(1, Plugin.MAX_LIMIT)
 
@@ -224,13 +237,11 @@ internal class PluginClient(
         caller: PluginCaller,
         plugin: Plugin,
         declaration: SourceDeclaration,
-        category: String,
-        item: String,
-        properties: List<String>?,
-        iconPixelSize: IconPixelSize?,
-        limit: Int?,
-    ): Flow<SourceUpdate> = plugin.observe(category, item, properties, iconPixelSize, limit, prompt = !caller.probe)
-        .map { update ->
+        request: SourceRequest,
+    ): Flow<SourceUpdate> {
+        val (category, item) = request
+        val iconPixelSize = request.iconPixelSize
+        return plugin.observeRequest(request, prompt = !caller.probe).map { update ->
             if (update !is SourceUpdate.Data) return@map update
             SourceUpdate.Data(
                 update.envelope.validated(declaration, iconPixelSize) { property, problem ->
@@ -247,6 +258,23 @@ internal class PluginClient(
         }
         .onStart { if (!caller.probe) runningApps.started(plugin.pluginUuid) }
         .onCompletion { if (!caller.probe) runningApps.stopped(plugin.pluginUuid) }
+    }
+
+    private fun Plugin.observeRequest(request: SourceRequest, prompt: Boolean): Flow<SourceUpdate> {
+        if (request.from == null && request.to == null) {
+            return observe(request.category, request.item, request.properties, request.iconPixelSize, request.limit, prompt)
+        }
+        val window = request.calendarWindow()
+        if (this !is CalendarPlugin || window == null) {
+            return flowOf(
+                SourceUpdate.Error(
+                    PluginErrors.INVALID_REQUEST,
+                    "Only calendar/event accepts from and to. Supply increasing epoch seconds at most 62 days apart.",
+                )
+            )
+        }
+        return observeEvents(request.properties, request.limit, window).map { SourceUpdate.Data(it) }
+    }
 
     // A plugin polled every minute would otherwise say the same thing every minute.
     private val reported = MutableStateFlow(emptySet<String>())

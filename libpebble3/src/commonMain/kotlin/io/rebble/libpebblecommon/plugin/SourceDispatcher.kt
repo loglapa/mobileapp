@@ -37,7 +37,7 @@ internal class SourceDispatcher(
             return
         }
         val request = try {
-            Json.decodeFromString<SubscribeRequest>(requestJson)
+            Json.decodeFromString<SourceRequest>(requestJson)
         } catch (e: SerializationException) {
             logger.w(e) { "subscribe: malformed request" }
             scope.launch {
@@ -72,11 +72,7 @@ internal class SourceDispatcher(
             client.observe(
                 PluginCaller.App(subject, appName),
                 plugin.metadata,
-                request.category,
-                request.item,
-                request.properties,
-                request.iconPixelSize,
-                request.limit,
+                request,
             ).collect { update ->
                 when (update) {
                     is SourceUpdate.Data -> {
@@ -104,17 +100,6 @@ internal class SourceDispatcher(
         val quoted = Json.encodeToString(String.serializer(), payload)
         jsRunner.eval("globalThis._signalSourceError($subscriptionId, $quoted)")
     }
-
-    @Serializable
-    private data class SubscribeRequest(
-        val category: String,
-        val item: String,
-        val properties: List<String>? = null,
-        val plugin: String? = null,
-        val maxStalenessMs: Long? = null,
-        val iconPixelSize: IconPixelSize? = null,
-        val limit: Int? = null,
-    )
 
     @Serializable
     private data class SourceErrorPayload(
